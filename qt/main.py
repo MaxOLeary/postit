@@ -30,6 +30,39 @@ from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QSystemTrayIcon,
 RADIUS = 26
 EDGE = 8
 FILL = QColor(28, 28, 30, 210)
+
+
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+def _checking():
+    return "--check" in sys.argv
+
+
+def apply_windows_glass(hwnd):
+    """Desktop acrylic. Windows only draws it for a window that still has a frame."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    dwm = ctypes.windll.dwmapi
+    style = user32.GetWindowLongW(hwnd, -16)
+    user32.SetWindowLongW(hwnd, -16, style | 0x00C00000 | 0x00040000)
+    # SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0004 | 0x0010 | 0x0020)
+    margins = _MARGINS(-1, -1, -1, -1)
+    dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
+    acrylic = ctypes.c_int(3)  # DWMSBT_TRANSIENTWINDOW, desktop acrylic
+    dwm.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(acrylic), ctypes.sizeof(acrylic))
+    dark = ctypes.c_int(1)
+    dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+    rounded = ctypes.c_int(2)  # DWMWCP_ROUND
+    dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(rounded), ctypes.sizeof(rounded))
 INK_RED = QColor("#D6382C")
 INK_GREEN = QColor("#61DE80")
 INK_BLUE = QColor("#58B0EC")
@@ -837,11 +870,20 @@ class NoteWindow(QWidget):
     def __init__(self, origin=None, path=None):
         super().__init__()
         _open.append(self)
-        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window
-        if sys.platform == "win32":
-            flags |= Qt.WindowType.Tool
-        self.setWindowFlags(flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._glass = sys.platform == "win32" and not _checking()
+        # A tool window is invisible to GlazeWM. The real note is a normal window
+        # so the tiling WM can place it. Checks stay tools so they are not tiled.
+        if self._glass:
+            self.setWindowFlags(Qt.WindowType.Window)
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+            self.setAutoFillBackground(False)
+        else:
+            flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window
+            if sys.platform == "win32":
+                flags |= Qt.WindowType.Tool
+            self.setWindowFlags(flags)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowTitle("Postit")
         self.resize(320, 380)
         self.setMinimumSize(220, 180)
         if origin is not None:
@@ -861,7 +903,8 @@ class NoteWindow(QWidget):
 
         self.edit = NoteEdit(self)
         self.edit.setFrameStyle(0)
-        self.edit.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        if not self._glass:
+            self.edit.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.edit.viewport().setAutoFillBackground(False)
         self.edit.setStyleSheet(
             "QTextEdit { background-color: rgba(0,0,0,0); color: rgba(255,255,255,247);"
@@ -914,6 +957,11 @@ class NoteWindow(QWidget):
     def _place_editor(self):
         self.edit.setGeometry(14, 30, max(0, self.width() - 28), max(0, self.height() - 44))
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._glass:
+            apply_windows_glass(int(self.winId()))
+
     def resizeEvent(self, event):
         self._place_buttons()
         self._place_editor()
@@ -924,6 +972,12 @@ class NoteWindow(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._glass:
+            # No opaque fill. The blur is the window. A light edge keeps the shape readable.
+            painter.setPen(QColor(255, 255, 255, 90))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 16, 16)
+            return
         path = QPainterPath()
         path.addRoundedRect(self.rect().adjusted(0, 0, -1, -1), RADIUS, RADIUS)
         painter.fillPath(path, FILL)
@@ -948,7 +1002,16 @@ class NoteWindow(QWidget):
             self.path = str(file)
             frame = self.note.get("frame") or []
             if isinstance(frame, list) and len(frame) == 4:
-                self.setGeometry(int(frame[0]), int(frame[1]), int(frame[2]), int(frame[3]))
+                x, y, w, h = (int(frame[0]), int(frame[1]), int(frame[2]), int(frame[3]))
+                screen = QApplication.primaryScreen()
+                area = screen.availableGeometry() if screen is not None else None
+                # A tiled GlazeWM window saves the whole workspace. That is not the note size.
+                stretched = area is not None and (w > area.width() * 0.7 or h > area.height() * 0.7)
+                if w >= 220 and h >= 180 and not stretched:
+                    self.setGeometry(x, y, w, h)
+                elif self._glass and area is not None:
+                    self.resize(320, 380)
+                    self.move(area.right() - 344, area.top() + 48)
             try:
                 size = float(self.note.get("fontSize") or 15)
             except (TypeError, ValueError):
