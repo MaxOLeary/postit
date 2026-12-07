@@ -4021,6 +4021,7 @@ private final class NoteDrawer: NSView {
             let g = NSGlassEffectView(frame: glassRect)
             g.cornerRadius = r
             g.tintColor = Style.drawerTint
+            g.style = .clear
             backing = g
         } else {
             let v = NSVisualEffectView(frame: glassRect)
@@ -4036,12 +4037,7 @@ private final class NoteDrawer: NSView {
         }
         backing.autoresizingMask = [.width, .height]
         clip.addSubview(backing)
-        // Same grain as the note, over the drawer's glass but under its rows.
-        // `clip` already rounds the right corners, so the grain stays square.
-        let grain = GrainView(frame: clip.bounds)
-        grain.layer?.cornerRadius = 0
-        grain.autoresizingMask = [.width, .height]
-        clip.addSubview(grain)
+        // Temporary: drawer grain is off for the same clear-glass look.
 
         let header = NSTextField(labelWithString: "NOTES")
         header.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
@@ -4286,14 +4282,10 @@ final class NoteController: NSObject, NSTextViewDelegate, NSWindowDelegate {
             let g = NSGlassEffectView(frame: window.contentLayoutRect)
             g.cornerRadius = Style.cornerRadius
             g.tintColor = Style.idleTint
-            // Max-picked from a side-by-side probe of the glass's hidden
-            // knobs ("L2"): regular frosted style with the private
-            // content-lensing flag at 2 bends light at the edges far harder
-            // than stock glass. responds-guarded so an OS update that drops
-            // the setter degrades to plain glass instead of crashing.
-            if g.responds(to: Selector(("set_contentLensing:"))) {
-                g.setValue(2, forKey: "_contentLensing")
-            }
+            // Temporary look: Apple's clear liquid glass, stock. The private
+            // content-lensing knob is off, and the grain layer is not added
+            // below, so the glass itself is what shows.
+            g.style = .clear
             // The glass paints a soft shadow/edge around its rounded shape.
             // The window has no shadow of its own, so that spill lands on the
             // window's square surface and reads as a faint hard-cornered block
@@ -4465,7 +4457,10 @@ final class NoteController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         drawer.isHidden = true
         drawer.onOpen = { [weak self] id in self?.manager?.openNote(id: id) }
         drawer.onDelete = { [weak self] id, title in self?.manager?.confirmDelete(id: id, title: title) }
-        drawer.onNew = { [weak self] in self?.manager?.newNote() }
+        drawer.onNew = { [weak self] in
+            guard let self else { return }
+            self.manager?.newNote(beside: self)
+        }
         drawer.onReorder = { [weak self] ids in self?.manager?.setNoteOrder(ids) }
         drawer.onResize = { [weak self] dx in self?.resizeDrawer(by: dx) }
         drawer.onResizeEnd = { [weak self] in self?.saveDrawerWidth() }
@@ -4555,12 +4550,7 @@ final class NoteController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let root = NSView(frame: window.contentLayoutRect)
         root.autoresizesSubviews = true
         root.addSubview(glass)
-        // Grain sits between the glass and the UI: it speckles the note's
-        // surface but never the text or buttons stacked above it.
-        let grain = GrainView(frame: glass.frame)
-        grain.autoresizingMask = [.width, .height]
-        root.addSubview(grain)
-        // The glass edge goes over the grain too, so the rim reads clean.
+        // Temporary: grain is not added, so the clear glass shows on its own.
         let edge = EdgeLightView(frame: glass.frame)
         edge.autoresizingMask = [.width, .height]
         root.addSubview(edge)
@@ -4611,6 +4601,41 @@ final class NoteController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         if let mon = sizeMenuMonitor { NSEvent.removeMonitor(mon) }
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    /// Which way the last new note stepped. -1 is left, and left is the
+    /// start. The step keeps going that way until the next note would leave
+    /// the screen, then it turns around. That is the zigzag.
+    private static let popDirectionKey = "NotePopDirection"
+    /// A bit more than an inch (72pt), so each new note clears the last one.
+    private static let popStep: CGFloat = 108
+
+    /// Where a new note spawned from this one should sit. Same size, same
+    /// vertical spot, `popStep` to the left until that runs off the left edge,
+    /// then the same step to the right until the right edge, then left again.
+    func frameForNotePoppedOut() -> [CGFloat] {
+        let f = window.frame
+        let step = Self.popStep
+        var dir = UserDefaults.standard.integer(forKey: Self.popDirectionKey)
+        if dir == 0 { dir = -1 }
+        let vis = (window.screen ?? NSScreen.main)?.visibleFrame
+        func fits(_ x: CGFloat) -> Bool {
+            guard let vis else { return true }
+            return x >= vis.minX && x + f.size.width <= vis.maxX
+        }
+        var x = f.origin.x + CGFloat(dir) * step
+        if !fits(x) {
+            let turned = -dir
+            let other = f.origin.x + CGFloat(turned) * step
+            if fits(other) {
+                dir = turned
+                x = other
+            }
+        }
+        UserDefaults.standard.set(dir, forKey: Self.popDirectionKey)
+        let placed = Self.onScreen(NSRect(x: x, y: f.origin.y,
+                                          width: f.size.width, height: f.size.height))
+        return [placed.origin.x, placed.origin.y, placed.size.width, placed.size.height]
     }
 
     /// Pull a saved frame back onto a screen, so a note can never restore to a
@@ -5550,7 +5575,7 @@ final class NoteController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     // MARK: toolbar actions & ink
-    @objc private func newNote() { manager?.newNote() }
+    @objc private func newNote() { manager?.newNote(beside: self) }
     @objc private func startMeeting() { manager?.startMeeting() }
 
     private func changeFont(by delta: CGFloat) {
@@ -7248,12 +7273,12 @@ final class NotesManager: NSObject, NSMenuDelegate {
         }
     }
 
-    func newNote() {
+    func newNote(beside source: NoteController? = nil) {
         var data = NoteData(id: UUID().uuidString)
-        // Cascade off the frontmost note so a new one isn't hidden behind it.
-        if let front = controllers.last {
-            let f = front.windowRef.frame
-            data.frame = [f.origin.x + 26, f.origin.y - 26, f.size.width, f.size.height]
+        // Same size as the note it came from, stepped to the side in the
+        // current zigzag direction, so it isn't hidden behind that note.
+        if let from = source ?? (NSApp.keyWindow?.delegate as? NoteController) ?? controllers.last {
+            data.frame = from.frameForNotePoppedOut()
         }
         let c = open(data)
         c.windowRef.makeKeyAndOrderFront(nil)
@@ -7268,9 +7293,8 @@ final class NotesManager: NSObject, NSMenuDelegate {
         var data = NoteData(id: UUID().uuidString,
                             text: imported.title,
                             blocks: imported.blocks)
-        if let front = controllers.last {
-            let f = front.windowRef.frame
-            data.frame = [f.origin.x + 26, f.origin.y - 26, f.size.width, f.size.height]
+        if let from = NSApp.keyWindow?.delegate as? NoteController ?? controllers.last {
+            data.frame = from.frameForNotePoppedOut()
         }
         let c = open(data)
         c.flush()                               // its file exists on disk right away
