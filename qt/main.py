@@ -1,12 +1,14 @@
-"""Frameless dark note window. Text and section blocks load and save RTF."""
+"""Frameless glass notes. On Hyprland they float, blur, and remember their place."""
 
 import base64
 import ctypes
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -15,21 +17,29 @@ from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontDatabase,
     QIcon,
     QKeyEvent,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPalette,
     QPixmap,
+    QShortcut,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QSystemTrayIcon, QTextEdit, QWidget
 
 RADIUS = 26
 EDGE = 8
-FILL = QColor(28, 28, 30, 210)
+FILL = QColor(26, 27, 38, 150)
+EDGE_INK = QColor(255, 255, 255, 90)
+APP_ID = "postit"
+SOCKET_NAME = "postit"
+NOTE_FONT = "Libron"
 
 
 class _MARGINS(ctypes.Structure):
@@ -79,6 +89,27 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "round-trip.json"
 DEV_NOTES = Path(__file__).resolve().parent / "dev-notes"
 NEW_NOTE_LABEL = "New note"
 QUIT_LABEL = "Quit"
+WELCOME = """Welcome to Postit
+
+Notes sit on the desktop and save as you type.
+
+RR  red ink
+GG  green ink
+BB  blue ink
+WW  back to white
+##  a section
+-   then space, a bullet
+[]  then space, a checkbox
+--- then Enter, a line
+
+Command+N or Command+T  a new note
+Command+W  close this note
+Command+Q  quit
+Command and plus or minus  text size
+
+Drag the top edge to move a note. Drag a corner to resize it.
+The tray icon lists every note.
+"""
 
 # Qt's document writer has HTML, not RTF. Notes store a small RTF subset:
 # text, a color table, and font size.
@@ -529,6 +560,7 @@ def set_document_rtf(doc, data, default_size=15):
     cursor.removeSelectedText()
     for text, color, size in runs:
         fmt = QTextCharFormat()
+        fmt.setFontFamilies([NOTE_FONT])
         fmt.setFontPointSize(size or float(default_size))
         if color is not None:
             fmt.setForeground(QColor(color[0], color[1], color[2]))
@@ -742,6 +774,7 @@ class NoteEdit(QTextEdit):
     def _char_format(self, bold=None):
         fmt = QTextCharFormat()
         size = self.font().pointSize()
+        fmt.setFontFamilies([NOTE_FONT])
         fmt.setFontPointSize(float(size if size > 0 else 15))
         fmt.setForeground(QColor(self.ink))
         if bold is None:
@@ -866,6 +899,91 @@ class NoteEdit(QTextEdit):
         cursor.endEditBlock()
 
 
+def hyprland_active():
+    """True when this process is a real Wayland window on Hyprland."""
+    if _checking():
+        return False
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    app = QApplication.instance()
+    return app is not None and app.platformName() == "wayland"
+
+
+def hypr_eval(script):
+    try:
+        result = subprocess.run(
+            ["hyprctl", "eval", script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    text = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0 or "error:" in text.lower():
+        print(text.strip(), file=sys.stderr)
+    return result.stdout or ""
+
+
+def hypr_clients():
+    try:
+        out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=2)
+        data = json.loads(out)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def hypr_place(address, x, y, w, h):
+    """Float a note and put it at a saved spot. Hyprland owns positions on Wayland."""
+    window = json.dumps(f"address:{address}")
+    hypr_eval(
+        "hl.dispatch(hl.dsp.window.float({ action = \"on\", window = "
+        + window
+        + " }))\n"
+        + f"hl.dispatch(hl.dsp.window.resize({{ x = {int(w)}, y = {int(h)}, window = {window} }}))\n"
+        + f"hl.dispatch(hl.dsp.window.move({{ x = {int(x)}, y = {int(y)}, window = {window} }}))\n"
+    )
+
+
+def hypr_focus(address):
+    if not address:
+        return
+    window = json.dumps(f"address:{address}")
+    hypr_eval(f"hl.dispatch(hl.dsp.focus({{ window = {window} }}))")
+
+
+def load_note_font():
+    fonts = Path(__file__).resolve().parent.parent / "Swift" / "fonts"
+    if not fonts.is_dir():
+        return
+    for name in (
+        "Libron-Regular.ttf",
+        "Libron-Italic.ttf",
+        "Libron-Bold.ttf",
+        "Libron-BoldItalic.ttf",
+    ):
+        path = fonts / name
+        if path.is_file():
+            QFontDatabase.addApplicationFont(str(path))
+
+
+def next_origin():
+    screen = QApplication.primaryScreen()
+    area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+    n = len([win for win in _open if win.isVisible()])
+    x = area.left() + 40 + (n % 6) * 28
+    y = area.top() + 36 + (n % 6) * 28
+    x = min(x, max(area.left(), area.right() - 340))
+    y = min(y, max(area.top(), area.bottom() - 400))
+    return QPoint(int(x), int(y))
+
+
+def welcome_marker():
+    return notes_directory().parent / "welcomed"
+
+
 class NoteWindow(QWidget):
     def __init__(self, origin=None, path=None):
         super().__init__()
@@ -893,6 +1011,11 @@ class NoteWindow(QWidget):
         self._resize_mask = None
         self._resize_from = None
         self._geom_from = None
+        self._hypr_address = None
+        self._hypr_box = None
+        self._placed = not hyprland_active()
+        self._ignore_adopt_until = 0.0
+        self._note_id = None
         self.path = None
         self.note = {}
         self.block = None
@@ -917,6 +1040,7 @@ class NoteWindow(QWidget):
         pal.setColor(QPalette.ColorRole.Text, QColor(255, 255, 255))
         self.edit.setPalette(pal)
         self.edit.viewport().setPalette(pal)
+        self.edit.setTextColor(QColor(INK_WHITE))
         self.edit.document().setDocumentMargin(0)
         self._apply_font_size(15)
 
@@ -938,17 +1062,187 @@ class NoteWindow(QWidget):
         self.edit.textChanged.connect(self._schedule_save)
         if path:
             self.load(path)
+        self._note_id = self._read_note_id()
+        self._publish_title()
+        self._bind_shortcuts()
 
     def _schedule_save(self):
         if self._loading or not self.path:
             return
         self._save_timer.start(SAVE_MS)
 
+    def _lift_black_ink(self):
+        """The theme paints uncolored text black. Black ink is not a note color."""
+        cursor = QTextCursor(self.edit.document())
+        cursor.beginEditBlock()
+        block = self.edit.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                color = frag.charFormat().foreground().color()
+                if (
+                    not color.isValid()
+                    or (color.red() < 40 and color.green() < 40 and color.blue() < 40)
+                ):
+                    fmt = QTextCharFormat()
+                    fmt.setFontFamilies([NOTE_FONT])
+                    fmt.setForeground(QColor(INK_WHITE))
+                    cursor.setPosition(frag.position())
+                    cursor.setPosition(
+                        frag.position() + frag.length(), QTextCursor.MoveMode.KeepAnchor
+                    )
+                    cursor.mergeCharFormat(fmt)
+                it += 1
+            block = block.next()
+        cursor.endEditBlock()
+        self.edit.setTextColor(QColor(INK_WHITE))
+
+    def _ink_plain_text(self):
+        """Plain notes have no color of their own. Paint them in the default ink."""
+        self._lift_black_ink()
+
+    def _read_note_id(self):
+        if isinstance(self.note, dict) and self.note.get("id"):
+            return str(self.note["id"])
+        if self.path:
+            return Path(self.path).stem
+        return "note"
+
+    def _bind_shortcuts(self):
+        # Command on this MacBook sends Control, which is what the Mac app calls Cmd.
+        bindings = (
+            ("Ctrl+N", self.spawn),
+            ("Ctrl+T", self.spawn),
+            ("Ctrl+W", self.close),
+            ("Ctrl+Q", quit_app),
+            ("Ctrl+=", lambda: self._change_font_size(1)),
+            ("Ctrl+Shift+=", lambda: self._change_font_size(1)),
+            ("Ctrl+-", lambda: self._change_font_size(-1)),
+        )
+        for seq, slot in bindings:
+            shortcut = QShortcut(QKeySequence(seq), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(slot)
+
+    def _change_font_size(self, delta):
+        try:
+            size = int(round(float(self.note.get("fontSize") or 15)))
+        except (TypeError, ValueError):
+            size = 15
+        size = max(10, min(48, size + delta))
+        self.note["fontSize"] = size
+        self._apply_font_size(size)
+        cursor = QTextCursor(self.edit.document())
+        cursor.beginEditBlock()
+        block = self.edit.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                point = frag.charFormat().fontPointSize()
+                if point <= 0:
+                    point = float(size - delta)
+                fmt = QTextCharFormat()
+                fmt.setFontPointSize(max(8.0, point + delta))
+                fmt.setFontFamilies([NOTE_FONT])
+                cursor.setPosition(frag.position())
+                cursor.setPosition(frag.position() + frag.length(), QTextCursor.MoveMode.KeepAnchor)
+                cursor.mergeCharFormat(fmt)
+                it += 1
+            block = block.next()
+        cursor.endEditBlock()
+        self._schedule_save()
+
     def _apply_font_size(self, size):
-        font = self.edit.font()
+        font = QFont(NOTE_FONT)
         font.setPointSize(int(round(float(size))))
         self.edit.document().setDefaultFont(font)
         self.edit.setFont(font)
+
+    def _publish_title(self):
+        # The first title is the note id so Hyprland can tell notes apart.
+        # Once the window is placed, initialTitle keeps that id and the visible
+        # title becomes the note's first line.
+        if hyprland_active() and not self._placed:
+            self.setWindowTitle(f"Postit:{self._note_id or 'note'}")
+            return
+        title = note_title(self.edit.toPlainText())
+        if title == "Untitled note":
+            title = "Postit"
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+
+    def frame_now(self):
+        if self._hypr_box is not None:
+            return list(self._hypr_box)
+        if hyprland_active() and isinstance(self.note, dict):
+            saved = self.note.get("frame")
+            if isinstance(saved, list) and len(saved) == 4:
+                return [int(saved[0]), int(saved[1]), int(saved[2]), int(saved[3])]
+        geom = self.geometry()
+        return [geom.x(), geom.y(), geom.width(), geom.height()]
+
+    def _find_hypr_client(self, clients=None):
+        if clients is None:
+            clients = hypr_clients()
+        if self._hypr_address:
+            for client in clients:
+                if client.get("address") == self._hypr_address:
+                    return client
+        want = f"Postit:{self._note_id or 'note'}"
+        for client in clients:
+            if client.get("initialTitle") == want or client.get("title") == want:
+                return client
+        return None
+
+    def _place_on_hyprland(self, attempt=0):
+        if not hyprland_active():
+            self._placed = True
+            return
+        client = self._find_hypr_client()
+        if client is None:
+            if attempt < 12:
+                QTimer.singleShot(80, lambda attempt=attempt: self._place_on_hyprland(attempt + 1))
+            else:
+                self._placed = True
+                self._publish_title()
+            return
+        self._hypr_address = client.get("address")
+        frame = self.frame_now()
+        x, y, w, h = frame
+        if w < 220 or h < 180:
+            w, h = 320, 380
+        screen = QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else None
+        if area is not None and w > area.width() * 0.92 and h > area.height() * 0.92:
+            origin = next_origin()
+            x, y, w, h = origin.x(), origin.y(), 320, 380
+        hypr_place(self._hypr_address, x, y, w, h)
+        self._hypr_box = [int(x), int(y), int(w), int(h)]
+        self._ignore_adopt_until = time.monotonic() + 0.5
+        self._placed = True
+        self._publish_title()
+
+    def adopt_hypr_client(self, client):
+        if not self._placed or not self.path or time.monotonic() < self._ignore_adopt_until:
+            return
+        at = client.get("at") or [0, 0]
+        size = client.get("size") or [0, 0]
+        if len(at) < 2 or len(size) < 2:
+            return
+        box = [int(at[0]), int(at[1]), int(size[0]), int(size[1])]
+        if box[2] < 50 or box[3] < 50:
+            return
+        self._hypr_address = client.get("address") or self._hypr_address
+        if box == self._hypr_box:
+            return
+        self._hypr_box = box
+        if self._loading or not isinstance(self.note, dict):
+            return
+        self.note["frame"] = box
+        if not self._save_timer.isActive():
+            self.save()
 
     def _place_buttons(self):
         self.plus.move(12, 10)
@@ -961,6 +1255,9 @@ class NoteWindow(QWidget):
         super().showEvent(event)
         if self._glass:
             apply_windows_glass(int(self.winId()))
+        self._lift_black_ink()
+        if hyprland_active():
+            QTimer.singleShot(60, self._place_on_hyprland)
 
     def resizeEvent(self, event):
         self._place_buttons()
@@ -978,9 +1275,13 @@ class NoteWindow(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 16, 16)
             return
+        rect = self.rect().adjusted(0, 0, -1, -1)
         path = QPainterPath()
-        path.addRoundedRect(self.rect().adjusted(0, 0, -1, -1), RADIUS, RADIUS)
+        path.addRoundedRect(rect, RADIUS, RADIUS)
         painter.fillPath(path, FILL)
+        painter.setPen(EDGE_INK)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), RADIUS, RADIUS)
 
     def load(self, path):
         self._loading = True
@@ -1006,7 +1307,8 @@ class NoteWindow(QWidget):
                 screen = QApplication.primaryScreen()
                 area = screen.availableGeometry() if screen is not None else None
                 # A tiled GlazeWM window saves the whole workspace. That is not the note size.
-                stretched = area is not None and (w > area.width() * 0.7 or h > area.height() * 0.7)
+                # A tiled window can save the whole workspace as its frame. A tall note is not that.
+                stretched = area is not None and w > area.width() * 0.92 and h > area.height() * 0.92
                 if w >= 220 and h >= 180 and not stretched:
                     self.setGeometry(x, y, w, h)
                 elif self._glass and area is not None:
@@ -1047,6 +1349,7 @@ class NoteWindow(QWidget):
                     self.edit.setPlainText(plain)
             else:
                 self.edit.setPlainText(plain)
+                self._ink_plain_text()
             self._place_editor()
         finally:
             self._loading = False
@@ -1062,6 +1365,7 @@ class NoteWindow(QWidget):
             if runs is not None:
                 for text, color, sz in runs:
                     fmt = QTextCharFormat()
+                    fmt.setFontFamilies([NOTE_FONT])
                     fmt.setFontPointSize(sz or float(size))
                     fmt.setFontWeight(QFont.Weight.Normal)
                     if color is not None:
@@ -1072,6 +1376,7 @@ class NoteWindow(QWidget):
                 return
         if plain:
             fmt = QTextCharFormat()
+            fmt.setFontFamilies([NOTE_FONT])
             fmt.setFontPointSize(float(size))
             fmt.setFontWeight(QFont.Weight.Normal)
             fmt.setForeground(QColor(INK_WHITE))
@@ -1097,6 +1402,7 @@ class NoteWindow(QWidget):
                 except (TypeError, ValueError):
                     title_size = float(size)
                 fmt = QTextCharFormat()
+                fmt.setFontFamilies([NOTE_FONT])
                 fmt.setFontPointSize(title_size)
                 fmt.setFontWeight(QFont.Weight.Bold)
                 fmt.setForeground(ink_from_name(block.get("titleInk")))
@@ -1167,8 +1473,8 @@ class NoteWindow(QWidget):
         self.note["text"] = plain
         if "fontSize" not in self.note:
             self.note["fontSize"] = size
-        geom = self.geometry()
-        self.note["frame"] = [geom.x(), geom.y(), geom.width(), geom.height()]
+        self.note["frame"] = self.frame_now()
+        self._publish_title()
         if self._has_section():
             self.note["blocks"] = self._section_blocks(size)
             self.block = next(
@@ -1198,7 +1504,30 @@ class NoteWindow(QWidget):
         atomic_write(self.path, self.note)
 
     def spawn(self):
-        return open_new_note(self.pos() + QPoint(26, 26))
+        if self._hypr_box is not None:
+            origin = QPoint(self._hypr_box[0] + 28, self._hypr_box[1] + 28)
+        else:
+            origin = self.pos() + QPoint(28, 28)
+        return open_new_note(origin)
+
+    def _system_drag(self, mask):
+        if not hyprland_active():
+            return False
+        handle = self.windowHandle()
+        if handle is None:
+            return False
+        if mask:
+            edges = Qt.Edge(0)
+            if mask & 1:
+                edges |= Qt.Edge.LeftEdge
+            if mask & 2:
+                edges |= Qt.Edge.RightEdge
+            if mask & 4:
+                edges |= Qt.Edge.TopEdge
+            if mask & 8:
+                edges |= Qt.Edge.BottomEdge
+            return bool(handle.startSystemResize(edges))
+        return bool(handle.startSystemMove())
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1208,6 +1537,8 @@ class NoteWindow(QWidget):
             return
         local = event.position().toPoint()
         mask = edge_at(local, self.size())
+        if self._system_drag(mask):
+            return
         if mask:
             self._resize_mask = mask
             self._resize_from = event.globalPosition().toPoint()
@@ -1264,22 +1595,70 @@ def open_new_note(origin=None):
     folder = ensure_notes_dir()
     note_id = str(uuid.uuid4())
     path = folder / f"{note_id}.json"
+    if origin is None:
+        for win in reversed(_open):
+            box = getattr(win, "_hypr_box", None)
+            if win.isVisible() and box is not None:
+                origin = QPoint(box[0] + 28, box[1] + 28)
+                break
+            if win.isVisible():
+                origin = win.pos() + QPoint(28, 28)
+                break
+    if origin is None:
+        origin = next_origin()
     note = {
         "id": note_id,
         "text": "",
         "fontSize": 15,
-        "frame": [],
+        "frame": [int(origin.x()), int(origin.y()), 320, 380],
         "blocks": [{"kind": "text", "text": "", "title": "", "collapsed": False}],
     }
     atomic_write(path, note)
-    if origin is None:
-        for win in reversed(_open):
-            if win.isVisible():
-                origin = win.pos() + QPoint(26, 26)
-                break
     window = NoteWindow(origin=origin, path=str(path))
     window.show()
     return window
+
+
+def open_welcome():
+    folder = ensure_notes_dir()
+    note_id = str(uuid.uuid4())
+    path = folder / f"{note_id}.json"
+    screen = QApplication.primaryScreen()
+    area = screen.availableGeometry() if screen is not None else None
+    width, height = 460, 620
+    if area is not None:
+        x = area.left() + max(24, (area.width() - width) // 2)
+        y = area.top() + max(24, (area.height() - height) // 5)
+    else:
+        x, y = 80, 48
+    note = {
+        "id": note_id,
+        "text": WELCOME,
+        "fontSize": 15,
+        "frame": [int(x), int(y), width, height],
+        "blocks": [{"kind": "text", "text": WELCOME, "title": "", "collapsed": False}],
+    }
+    atomic_write(path, note)
+    try:
+        welcome_marker().write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+    window = NoteWindow(path=str(path))
+    window.show()
+    return window
+
+
+def open_saved():
+    """Open every saved note. A first launch gets the welcome note once."""
+    rows = note_rows()
+    if rows:
+        window = None
+        for path, _title in rows:
+            window = open_path(path)
+        return window
+    if welcome_marker().exists():
+        return open_new_note()
+    return open_welcome()
 
 
 def open_path(path):
@@ -1288,6 +1667,8 @@ def open_path(path):
         if getattr(win, "path", None) == path and win.isVisible():
             win.raise_()
             win.activateWindow()
+            if hyprland_active():
+                hypr_focus(getattr(win, "_hypr_address", None))
             return win
     window = NoteWindow(path=path)
     window.show()
@@ -1821,13 +2202,83 @@ def check_typing(folder, pristine, errors, auto):
     auto["note"] = auto_note
 
 
+class Instance:
+    """One Postit process. A second launch asks this one for a new note."""
+
+    def __init__(self):
+        self.server = QLocalServer()
+        QLocalServer.removeServer(SOCKET_NAME)
+        self.server.listen(SOCKET_NAME)
+        self.server.newConnection.connect(self._accept)
+
+    def _accept(self):
+        sock = self.server.nextPendingConnection()
+        if sock is None:
+            return
+
+        def read():
+            command = bytes(sock.readAll()).decode("utf-8", errors="replace")
+            if "quit" in command:
+                quit_app()
+            elif "new" in command:
+                open_new_note()
+            sock.disconnectFromServer()
+
+        sock.readyRead.connect(read)
+        if sock.bytesAvailable():
+            read()
+
+
+def send_to_running(command):
+    sock = QLocalSocket()
+    sock.connectToServer(SOCKET_NAME)
+    if not sock.waitForConnected(200):
+        return False
+    sock.write(command.encode("utf-8"))
+    sock.waitForBytesWritten(200)
+    sock.disconnectFromServer()
+    return True
+
+
+class HyprlandPlaces:
+    """Wayland never tells the client where a window went. Ask Hyprland."""
+
+    def __init__(self):
+        self.timer = QTimer()
+        self.timer.setInterval(800)
+        self.timer.timeout.connect(self.sync)
+        if hyprland_active():
+            self.timer.start()
+
+    def sync(self):
+        if not hyprland_active():
+            return
+        clients = hypr_clients()
+        for win in list(_open):
+            if not win.isVisible():
+                continue
+            client = win._find_hypr_client(clients)
+            if client is not None:
+                win.adopt_hypr_client(client)
+
+
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("Postit")
+    app.setDesktopFileName(APP_ID)
+    load_note_font()
+    if "--new" in sys.argv and "--check" not in sys.argv and send_to_running("new"):
+        return 0
     if "--check" in sys.argv:
         app.setQuitOnLastWindowClosed(False)
         return run_check(app)
     hide_dock_icon()
     app.setQuitOnLastWindowClosed(False)
+    icon = Path(__file__).resolve().parent.parent / "Swift" / "icon" / "icon.svg"
+    if icon.is_file():
+        app.setWindowIcon(QIcon(str(icon)))
+    app.instance = Instance()
+    app.places = HyprlandPlaces()
     app.tray = Tray()
     if "--fixture" in sys.argv:
         index = sys.argv.index("--fixture")
@@ -1835,8 +2286,11 @@ def main():
             print("usage: main.py --fixture PATH", file=sys.stderr)
             return 2
         NoteWindow(path=sys.argv[index + 1]).show()
+    elif "--new" in sys.argv:
+        open_saved()
+        open_new_note()
     else:
-        open_restored()
+        open_saved()
     hide_dock_icon()
     return app.exec()
 
